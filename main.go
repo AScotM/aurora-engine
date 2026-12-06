@@ -7,6 +7,9 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"image"
+	imagecolor "image/color"
+	"image/png"
 	"io"
 	"math"
 	"math/rand"
@@ -18,24 +21,28 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unsafe"
 )
 
 type Config struct {
-	Width     int     `json:"width"`
-	Height    int     `json:"height"`
-	FPS       int     `json:"fps"`
-	Fireflies int     `json:"fireflies"`
-	Seed      int64   `json:"seed"`
-	Duration  float64 `json:"duration"`
-	Wind      float64 `json:"wind"`
-	Trails    float64 `json:"trails"`
-	Bloom     float64 `json:"bloom"`
-	Speed     float64 `json:"speed"`
-	Scene     string  `json:"scene"`
-	Palette   string  `json:"palette"`
-	Snapshot  string  `json:"snapshot"`
-	Metrics   string  `json:"metrics"`
-	Quiet     bool    `json:"quiet"`
+	Width        int     `json:"width"`
+	Height       int     `json:"height"`
+	FPS          int     `json:"fps"`
+	Fireflies    int     `json:"fireflies"`
+	Seed         int64   `json:"seed"`
+	Duration     float64 `json:"duration"`
+	Wind         float64 `json:"wind"`
+	Trails       float64 `json:"trails"`
+	Bloom        float64 `json:"bloom"`
+	Speed        float64 `json:"speed"`
+	Scene        string  `json:"scene"`
+	Palette      string  `json:"palette"`
+	Snapshot     string  `json:"snapshot"`
+	Metrics      string  `json:"metrics"`
+	AutoSize     bool    `json:"auto_size"`
+	Headless     bool    `json:"headless"`
+	TimelinePath string  `json:"timeline"`
+	Quiet        bool    `json:"quiet"`
 }
 type Particle struct {
 	X       float64 `json:"x"`
@@ -60,14 +67,21 @@ type Metrics struct {
 	Scene     string  `json:"scene"`
 }
 type Engine struct {
-	C      Config
-	RNG    *rand.Rand
-	P      []Particle
-	Light  []RGB
-	After  []RGB
-	Frames int
-	T      float64
-	Last   Metrics
+	C            Config
+	RNG          *rand.Rand
+	P            []Particle
+	Light        []RGB
+	After        []RGB
+	Frames       int
+	T            float64
+	Last         Metrics
+	Previous     []Particle
+	Grid         *SpatialGrid
+	Background   []RGB
+	History      Timeline
+	Kernel       []float64
+	KernelRadius int
+	FrameBuffer  strings.Builder
 }
 
 func clamp(x float64) float64 {
@@ -100,6 +114,7 @@ func New(c Config) *Engine {
 	for i := range e.P {
 		e.spawn(i, true)
 	}
+	e.prepare()
 	return e
 }
 func (e *Engine) spawn(i int, initial bool) {
@@ -136,9 +151,12 @@ func (e *Engine) field(x, y, t float64) (float64, float64) {
 }
 func (e *Engine) step(dt float64) {
 	e.T += dt
+	copy(e.Previous, e.P)
+	e.Grid.Rebuild(e.Previous)
+	decay := math.Pow(e.C.Trails, dt*30)
 	w, h := float64(e.C.Width), float64(e.C.Height)
 	for i := range e.After {
-		e.After[i] = scale(e.After[i], math.Pow(e.C.Trails, dt*30))
+		e.After[i] = scale(e.After[i], decay)
 		e.Light[i] = RGB{}
 	}
 	active := 0
@@ -161,32 +179,26 @@ func (e *Engine) step(dt float64) {
 			targetX += (w*.5 - p.X) * .0009
 			targetY += (h*.55 - p.Y) * .0009
 		}
-		p.VX = lerp(p.VX, targetX, .045*dt*30)
-		p.VY = lerp(p.VY, targetY, .045*dt*30)
+		p.VX = lerp(p.VX, targetX, 1-math.Exp(-1.35*dt))
+		p.VY = lerp(p.VY, targetY, 1-math.Exp(-1.35*dt))
 		p.X += p.VX * dt * 30 * e.C.Speed
 		p.Y += p.VY * dt * 30 * e.C.Speed
 		p.Age += dt
-		if p.X < 0 {
-			p.X += w
-		}
-		if p.X >= w {
-			p.X -= w
-		}
-		if p.Y < 0 {
-			p.Y += h
-		}
-		if p.Y >= h {
-			p.Y -= h
-		}
+		p.X = wrapCoordinate(p.X, w)
+		p.Y = wrapCoordinate(p.Y, h)
+		p.Phase = wrapCoordinate(p.Phase, 2*math.Pi)
 		near := 0.
-		for j := 0; j < 7; j++ {
-			q := e.P[(i+j*31+1)%len(e.P)]
-			dx := q.X - p.X
-			dy := q.Y - p.Y
-			if dx*dx+dy*dy < 70 {
-				near += math.Sin(q.Phase - p.Phase)
+		count := 0
+		for _, j := range e.Grid.Nearby(e.Previous[i].X, e.Previous[i].Y, 8, e.Previous) {
+			if j != i {
+				near += math.Sin(e.Previous[j].Phase - e.Previous[i].Phase)
+				count++
 			}
 		}
+		if count > 0 {
+			near /= float64(count)
+		}
+
 		p.Phase += dt * (p.Rate + .04*near)
 		pulse := math.Pow(math.Max(0, math.Sin(p.Phase)), 5)
 		shimmer := .6 + .4*math.Sin(e.T*2.3+float64(i)*.7)
@@ -198,7 +210,7 @@ func (e *Engine) step(dt float64) {
 			active++
 		}
 		base := glowColor(p.Species, e.C.Palette)
-		radius := 2.2 + e.C.Bloom*2.8
+		radius := float64(e.KernelRadius)
 		minX := int(math.Max(0, math.Floor(p.X-radius)))
 		maxX := int(math.Min(w-1, math.Ceil(p.X+radius)))
 		minY := int(math.Max(0, math.Floor(p.Y-radius)))
@@ -208,60 +220,71 @@ func (e *Engine) step(dt float64) {
 				dx := (float64(x) - p.X) * 1.1
 				dy := (float64(y) - p.Y) * 2.1
 				d2 := dx*dx + dy*dy
-				v := intensity * (.15*math.Exp(-d2/(radius*radius)) + .85*math.Exp(-d2/1.2))
+				v := intensity * e.kernelValue(d2)
 				idx := y*e.C.Width + x
 				e.Light[idx] = add(e.Light[idx], scale(base, v))
 			}
 		}
 	}
 	for i := range e.Light {
-		e.After[i] = add(e.After[i], e.Light[i])
+		e.After[i] = add(e.After[i], scale(e.Light[i], dt*30))
 	}
 	e.Frames++
+	if e.Frames%maxInt(1, e.C.FPS) == 0 {
+		e.History.Add(sampleEngine(e))
+	}
 	e.Last = Metrics{Frame: e.Frames, Time: e.T, Active: active, MeanGlow: mean / float64(len(e.P)), Coherence: math.Hypot(sx, sy) / float64(len(e.P)), Wind: e.C.Wind, Scene: e.C.Scene}
 }
 func byteColor(v float64) int { return int(255 * clamp(1-math.Exp(-v*1.8))) }
 func (e *Engine) pixel(x, y int) RGB {
 	c := e.After[y*e.C.Width+x]
-	u := float64(x) / float64(e.C.Width)
-	v := float64(y) / float64(e.C.Height)
-	sky := .012 + .015*(1-v)
-	c = add(c, color(sky*.35, sky*.7, sky*1.7))
-	if e.C.Scene == "grove" {
-		ground := .85 + .04*math.Sin(u*18) + .025*math.Sin(u*41)
-		if v > ground {
-			c = add(c, color(.025, .075, .035))
-		}
-	}
-	if e.C.Scene == "river" {
-		bank := .51 + .16*math.Sin(u*8)
-		if math.Abs(v-bank) < .04 {
-			c = add(c, color(.01, .04, .055))
-		}
-	}
+
+	c = add(c, e.Background[y*e.C.Width+x])
 	return c
 }
 func (e *Engine) render() string {
-	var b strings.Builder
-	b.Grow(e.C.Width * e.C.Height * 35)
+	b := &e.FrameBuffer
+	b.Reset()
+	b.Grow(e.C.Width * e.C.Height * 18)
 	b.WriteString("\x1b[H")
 	for y := 0; y < e.C.Height; y += 2 {
+		lastTop, lastBottom := -1, -1
 		for x := 0; x < e.C.Width; x++ {
-			top := e.pixel(x, y)
+			top := packedColor(e.pixel(x, y))
 			bottom := top
 			if y+1 < e.C.Height {
-				bottom = e.pixel(x, y+1)
+				bottom = packedColor(e.pixel(x, y+1))
 			}
-			fmt.Fprintf(&b, "\x1b[38;2;%d;%d;%dm\x1b[48;2;%d;%d;%dm▀", byteColor(top.R), byteColor(top.G), byteColor(top.B), byteColor(bottom.R), byteColor(bottom.G), byteColor(bottom.B))
+			if top != lastTop {
+				writeANSIColor(b, 38, top)
+				lastTop = top
+			}
+			if bottom != lastBottom {
+				writeANSIColor(b, 48, bottom)
+				lastBottom = bottom
+			}
+			b.WriteRune('▀')
 		}
-		b.WriteString("\x1b[0m\n")
+		b.WriteString("\x1b[0m\x1b[K")
+		if y+2 < e.C.Height || !e.C.Quiet {
+			b.WriteString("\r\n")
+		}
 	}
 	if !e.C.Quiet {
-		fmt.Fprintf(&b, "\x1b[0m AURORA ENGINE  %s  %s  %d lights  active %d  sync %.2f  t %.1fs\x1b[K", strings.ToUpper(e.C.Scene), strings.ToUpper(e.C.Palette), len(e.P), e.Last.Active, e.Last.Coherence, e.T)
+		status := fmt.Sprintf(" AURORA / %s / %s | %d lights | %d glowing | sync %.2f | %.1fs", strings.ToUpper(e.C.Scene), strings.ToUpper(e.C.Palette), len(e.P), e.Last.Active, e.Last.Coherence, e.T)
+		if len(status) > e.C.Width {
+			status = status[:e.C.Width]
+		}
+		b.WriteString(status)
+		b.WriteString("\x1b[K")
 	}
 	return b.String()
 }
+
 func (e *Engine) snapshot(path string) error {
+	if strings.HasSuffix(strings.ToLower(path), ".png") {
+		return e.snapshotPNG(path)
+	}
 	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
 		return err
 	}
@@ -316,8 +339,8 @@ func main() {
 	flag.StringVar(&configPath, "config", "", "JSON configuration file")
 	flag.IntVar(&c.Width, "width", 100, "render width in terminal cells")
 	flag.IntVar(&c.Height, "height", 48, "render height in pixel rows")
-	flag.IntVar(&c.FPS, "fps", 24, "frames per second")
-	flag.IntVar(&c.Fireflies, "fireflies", 140, "number of living lights")
+	flag.IntVar(&c.FPS, "fps", 15, "frames per second")
+	flag.IntVar(&c.Fireflies, "fireflies", 220, "number of living lights")
 	flag.Int64Var(&c.Seed, "seed", time.Now().UnixNano(), "deterministic random seed")
 	flag.Float64Var(&c.Duration, "duration", 0, "seconds to run, zero means continuous")
 	flag.Float64Var(&c.Wind, "wind", .7, "wind strength")
@@ -329,19 +352,50 @@ func main() {
 	flag.StringVar(&c.Snapshot, "snapshot", "", "write PPM snapshot when exiting")
 	flag.StringVar(&c.Metrics, "metrics", "", "write JSON metrics and particle state when exiting")
 	flag.BoolVar(&c.Quiet, "quiet", false, "hide status line")
+	flag.BoolVar(&c.AutoSize, "auto-size", true, "fit terminal canvas at startup")
+	flag.BoolVar(&c.Headless, "headless", false, "disable terminal animation")
+	flag.StringVar(&c.TimelinePath, "timeline", "", "export sampled timeline as CSV")
 	flag.Parse()
+	explicit := map[string]string{}
+	flag.Visit(func(f *flag.Flag) { explicit[f.Name] = f.Value.String() })
 	if err := load(configPath, &c); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
-	if c.Width < 16 || c.Width > 400 || c.Height < 8 || c.Height > 200 || c.FPS < 1 || c.FPS > 120 || c.Fireflies < 1 || c.Fireflies > 3000 || c.Trails < 0 || c.Trails >= 1 || c.Speed <= 0 {
-		fmt.Fprintln(os.Stderr, "invalid configuration dimensions or parameters")
+	for name, value := range explicit {
+		if err := flag.Set(name, value); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(2)
+		}
+	}
+	if c.AutoSize && !c.Headless && c.Duration == 0 {
+		cols, rows, ok := terminalSize()
+		if ok {
+			if _, set := explicit["width"]; !set {
+				c.Width = minInt(400, cols-1)
+			}
+			if _, set := explicit["height"]; !set {
+				reserved := 1
+				if !c.Quiet {
+					reserved++
+				}
+				c.Height = minInt(200, 2*(rows-reserved))
+			}
+		}
+	}
+	if err := validateConfig(c); err != nil {
+		fmt.Fprintln(os.Stderr, err)
 		os.Exit(2)
 	}
+	if c.Headless && c.Duration == 0 {
+		fmt.Fprintln(os.Stderr, "headless mode requires positive duration")
+		os.Exit(2)
+	}
+
 	e := New(c)
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
-	interactive := c.Duration <= 0
+	interactive := c.Duration <= 0 && !c.Headless
 	if interactive {
 		fmt.Print("\x1b[?1049h\x1b[?25l")
 		defer fmt.Print("\x1b[0m\x1b[?25h\x1b[?1049l")
@@ -362,13 +416,20 @@ func main() {
 			goto finish
 		default:
 		}
-		e.step(1 / float64(c.FPS))
+		for sub := 0; sub < maxInt(1, int(math.Ceil(30/float64(c.FPS)))); sub++ {
+			e.step(1 / float64(c.FPS) / float64(maxInt(1, int(math.Ceil(30/float64(c.FPS))))))
+		}
 		if interactive {
 			fmt.Print(e.render())
 			<-ticker.C
 		}
 	}
 finish:
+	if c.TimelinePath != "" {
+		if err := e.History.ExportCSV(c.TimelinePath); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+		}
+	}
 	if c.Snapshot != "" {
 		if err := e.snapshot(c.Snapshot); err != nil {
 			fmt.Fprintln(os.Stderr, err)
@@ -378,7 +439,7 @@ finish:
 		fmt.Fprintln(os.Stderr, err)
 	}
 	if !interactive {
-		fmt.Printf("Rendered %d frames, %.2f seconds, %d fireflies, coherence %.3f\n", e.Frames, e.T, len(e.P), e.Last.Coherence)
+		fmt.Printf("Simulated %d steps, %.2f seconds, %d fireflies, coherence %.3f\n", e.Frames, e.T, len(e.P), e.Last.Coherence)
 	}
 	_ = strconv.IntSize
 }
@@ -466,7 +527,7 @@ func habitatFor(scene string) Habitat {
 }
 
 func sampleEngine(e *Engine) Sample {
-	s := Sample{Frame: e.Frames, Time: e.T}
+	s := Sample{Frame: e.Frames, Time: e.T, Active: e.Last.Active}
 	if len(e.P) == 0 {
 		return s
 	}
@@ -477,9 +538,7 @@ func sampleEngine(e *Engine) Sample {
 		s.MeanEnergy += p.Energy
 		sum = sum.Add(Vec2{p.X, p.Y})
 		phase = phase.Add(Vec2{math.Cos(p.Phase), math.Sin(p.Phase)})
-		if p.Energy > .1 {
-			s.Active++
-		}
+
 	}
 	n := float64(len(e.P))
 	center := sum.Mul(1 / n)
@@ -926,10 +985,10 @@ func loadArchive(path string) (StateArchive, error) {
 }
 
 func restoreEngine(a StateArchive) (*Engine, error) {
-	if a.Config.Width < 16 || a.Config.Height < 8 {
+	if err := validateConfig(a.Config); err != nil {
 		return nil, errors.New("invalid archive canvas")
 	}
-	if len(a.Particles) == 0 {
+	if len(a.Particles) == 0 || len(a.Particles) > 3000 {
 		return nil, errors.New("archive contains no particles")
 	}
 	a.Config.Fireflies = len(a.Particles)
@@ -956,7 +1015,7 @@ func analyzeFrame(e *Engine) RenderStats {
 		return s
 	}
 	for i := range e.Light {
-		l := rgbLuminance(add(e.Light[i], e.After[i]))
+		l := rgbLuminance(e.After[i])
 		s.MeanBrightness += l
 		if l > s.PeakBrightness {
 			s.PeakBrightness = l
@@ -1000,19 +1059,19 @@ func validateConfig(c Config) error {
 	if c.Fireflies < 1 || c.Fireflies > 3000 {
 		return errors.New("fireflies must be 1..3000")
 	}
-	if c.Duration < 0 || math.IsNaN(c.Duration) || math.IsInf(c.Duration, 0) {
+	if c.Duration > 86400 || c.Duration < 0 || math.IsNaN(c.Duration) || math.IsInf(c.Duration, 0) {
 		return errors.New("invalid duration")
 	}
-	if c.Speed <= 0 || math.IsNaN(c.Speed) || math.IsInf(c.Speed, 0) {
+	if c.Speed > 10 || c.Speed <= 0 || math.IsNaN(c.Speed) || math.IsInf(c.Speed, 0) {
 		return errors.New("invalid speed")
 	}
-	if c.Trails < 0 || c.Trails >= 1 {
+	if math.IsNaN(c.Trails) || c.Trails < 0 || c.Trails >= 1 {
 		return errors.New("trails must be in [0,1)")
 	}
-	if c.Bloom < 0 || c.Bloom > 20 {
+	if math.IsNaN(c.Bloom) || c.Bloom < 0 || c.Bloom > 3 {
 		return errors.New("bloom must be 0..20")
 	}
-	if math.Abs(c.Wind) > 50 {
+	if math.IsNaN(c.Wind) || math.Abs(c.Wind) > 50 {
 		return errors.New("wind magnitude must not exceed 50")
 	}
 	switch c.Scene {
@@ -1282,4 +1341,116 @@ func populationStatistics(e *Engine) map[string]float64 {
 	result["coverage"] = analyzeFrame(e).Coverage
 	result["phase_variance"] = sampleEngine(e).CircularVariance
 	return result
+}
+func minInt(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
+}
+func maxInt(a, b int) int {
+	if a > b {
+		return a
+	}
+	return b
+}
+func wrapCoordinate(x, limit float64) float64 {
+	x = math.Mod(x, limit)
+	if x < 0 {
+		x += limit
+	}
+	return x
+}
+func terminalSize() (int, int, bool) {
+	var size struct{ Rows, Cols, X, Y uint16 }
+	_, _, errno := syscall.Syscall(syscall.SYS_IOCTL, os.Stdout.Fd(), uintptr(syscall.TIOCGWINSZ), uintptr(unsafe.Pointer(&size)))
+	return int(size.Cols), int(size.Rows), errno == 0 && size.Cols >= 17 && size.Rows >= 6
+}
+func packedColor(c RGB) int {
+	return (byteColor(c.R) >> 2 << 18) | (byteColor(c.G) >> 2 << 10) | (byteColor(c.B) >> 2 << 2)
+}
+func writeANSIColor(b *strings.Builder, mode, c int) {
+	b.WriteString("\x1b[")
+	b.WriteString(strconv.Itoa(mode))
+	b.WriteString(";2;")
+	b.WriteString(strconv.Itoa((c >> 16) & 255))
+	b.WriteByte(';')
+	b.WriteString(strconv.Itoa((c >> 8) & 255))
+	b.WriteByte(';')
+	b.WriteString(strconv.Itoa(c & 255))
+	b.WriteByte('m')
+}
+func (e *Engine) prepare() {
+	e.Previous = make([]Particle, len(e.P))
+	e.Grid = newSpatialGrid(e.C.Width, e.C.Height, 8)
+	e.KernelRadius = int(math.Ceil(2.2 + e.C.Bloom*2.8))
+	r := float64(e.KernelRadius)
+	e.Kernel = make([]float64, int(r*r*6*16)+1)
+	for i := range e.Kernel {
+		d := float64(i) / 16
+		e.Kernel[i] = .15*math.Exp(-d/(r*r)) + .85*math.Exp(-d/1.2)
+	}
+	e.Background = make([]RGB, len(e.Light))
+	e.History.Capacity = 2048
+	for y := 0; y < e.C.Height; y++ {
+		for x := 0; x < e.C.Width; x++ {
+			e.Background[y*e.C.Width+x] = e.landscape(x, y)
+		}
+	}
+}
+func (e *Engine) kernelValue(d float64) float64 {
+	i := int(d * 16)
+	if i < 0 || i >= len(e.Kernel) {
+		return 0
+	}
+	return e.Kernel[i]
+}
+func (e *Engine) landscape(x, y int) RGB {
+	u, v := float64(x)/float64(e.C.Width), float64(y)/float64(e.C.Height)
+	mist := .5 + .5*math.Sin(u*11+math.Sin(v*8)*2)
+	sky := .008 + .025*(1-v) + .012*mist
+	c := RGB{sky * .28, sky * .65, sky * 1.5}
+	horizon := .76 + .06*math.Sin(u*17) + .025*math.Sin(u*39)
+	if e.C.Scene == "river" {
+		horizon = .48 + .13*math.Sin(u*8)
+		if v > horizon {
+			c = RGB{.006, .025 + .018*mist, .045 + .02*mist}
+		}
+	} else if v > horizon {
+		c = RGB{.006, .023, .012}
+	}
+	if e.C.Scene == "grove" || e.C.Scene == "canopy" {
+		trunk := math.Abs(math.Sin(u*39 + math.Sin(v*3)*.25))
+		if trunk < .045 && v > .12 {
+			c = scale(c, .25)
+		}
+	}
+	moon := math.Hypot((u-.78)*2, v-.16)
+	c = add(c, scale(RGB{.12, .19, .3}, math.Exp(-moon*moon*180)))
+	if hashNoise(x, y, float64(e.C.Seed%10000)) > .995 && v < .5 {
+		c = add(c, RGB{.12, .15, .2})
+	}
+	return c
+}
+func (e *Engine) snapshotPNG(path string) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+		return err
+	}
+	f, err := os.Create(path)
+	if err != nil {
+		return err
+	}
+	img := image.NewRGBA(image.Rect(0, 0, e.C.Width, e.C.Height))
+	for y := 0; y < e.C.Height; y++ {
+		for x := 0; x < e.C.Width; x++ {
+			c := e.pixel(x, y)
+			img.SetRGBA(x, y, imagecolor.RGBA{uint8(byteColor(c.R)), uint8(byteColor(c.G)), uint8(byteColor(c.B)), 255})
+		}
+	}
+	err = png.Encode(f, img)
+	closeErr := f.Close()
+	if err != nil {
+		return err
+	}
+	return closeErr
 }
